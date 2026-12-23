@@ -104,7 +104,7 @@ public sealed class PrivateTreePolicyTests
         (int verdict, string source) = IgnoreQuery(NoteInPrivateTree);
 
         Assert.Equal(Ignored, verdict);
-        Assert.StartsWith($"{IgnoreFile}:", source, StringComparison.Ordinal);
+        Assert.StartsWith($"{IgnoreFileAsGitNamesIt()}:", source, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -117,7 +117,7 @@ public sealed class PrivateTreePolicyTests
         (int verdict, string source) = IgnoreQuery("sweep-runs/candidates.jsonl");
 
         Assert.Equal(Ignored, verdict);
-        Assert.StartsWith($"{IgnoreFile}:", source, StringComparison.Ordinal);
+        Assert.StartsWith($"{IgnoreFileAsGitNamesIt()}:", source, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -147,6 +147,23 @@ public sealed class PrivateTreePolicyTests
             .Equals(PrivateWorkingTree, StringComparison.Ordinal);
 
     /// <summary>
+    /// The ignore file beside the solution, spelled the way git spells it in an answer: from
+    /// the top of the checkout it is in. That is the bare name where this repository is the
+    /// whole checkout, and has the folder in front where it is one folder of a larger one. An
+    /// ignore file further up in such a checkout is a different name and not accepted, since
+    /// a clone of this repository does not have it.
+    /// </summary>
+    private static string IgnoreFileAsGitNamesIt()
+    {
+        string[] arguments = ["rev-parse", "--show-prefix"];
+        (int exitCode, string prefix, string failure) = Git(arguments);
+
+        AssertAnswered(exitCode == 0, arguments, exitCode, failure);
+
+        return prefix + IgnoreFile;
+    }
+
+    /// <summary>
     /// Asks git whether it would ignore <paramref name="relativePath"/>, and returns the
     /// verdict together with the rule that produced it. The index is deliberately left out of
     /// the question: the claim is about the rules this repository carries, not about which
@@ -155,7 +172,15 @@ public sealed class PrivateTreePolicyTests
     private static (int Verdict, string Source) IgnoreQuery(string relativePath)
     {
         string[] arguments = ["check-ignore", "--no-index", "--verbose", "--", relativePath];
+        (int exitCode, string source, string failure) = Git(arguments);
 
+        AssertAnswered(exitCode is Ignored or NotIgnored, arguments, exitCode, failure);
+
+        return (exitCode, source);
+    }
+
+    private static (int ExitCode, string Output, string Failure) Git(string[] arguments)
+    {
         ProcessStartInfo start = new("git")
         {
             WorkingDirectory = RepositoryLayout.Root.FullName,
@@ -174,15 +199,17 @@ public sealed class PrivateTreePolicyTests
                 + "working tree, so the suite has to run from a checkout with git available.");
 
         // One line at most either way, so neither pipe can fill and stall the process.
-        string source = git.StandardOutput.ReadToEnd().Trim();
+        string output = git.StandardOutput.ReadToEnd().Trim();
         string failure = git.StandardError.ReadToEnd().Trim();
         git.WaitForExit();
 
-        Assert.True(
-            git.ExitCode is Ignored or NotIgnored,
-            $"'git {string.Join(' ', arguments)}' did not answer: it exited with "
-            + $"{git.ExitCode}. {failure}");
-
-        return (git.ExitCode, source);
+        return (git.ExitCode, output, failure);
     }
+
+    private static void AssertAnswered(
+        bool answered, string[] arguments, int exitCode, string failure) =>
+        Assert.True(
+            answered,
+            $"'git {string.Join(' ', arguments)}' did not answer: it exited with "
+            + $"{exitCode}. {failure}");
 }

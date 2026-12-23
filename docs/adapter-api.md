@@ -243,10 +243,12 @@ exception from this table or an engine/upstream exception propagating unchanged.
 
 ## 4. Pre-save recalculation — the ClosedXML-family default
 
-The charter's safe-default rule makes this the canonical correct-by-default behaviour: the engine is
-a read-only, no-recalculation renderer, so whatever cached formula values the upstream workbook
-carries are what gets rendered. A workbook built or mutated in memory can carry stale ones. The
-adapter's job is to make that footgun unreachable by accident.
+The charter's safe-default rule makes this the canonical correct-by-default behaviour. By default the
+engine calculates a workbook only when a formula was saved without a result, when the file does not
+say which Excel calculated it, or when it asks to be calculated on opening. In every other case it
+renders the cached formula values the upstream workbook carries, and so it does in manual calculation
+mode and where it cannot calculate one of the formulas. A workbook built or mutated in memory can
+carry stale ones. The adapter's job is to make that footgun unreachable by accident.
 
 **The default is on.** `RecalculateBeforeSave` is `true` in the options record's property
 initializer, so every call path starts from it (§3.3 rule 2).
@@ -289,11 +291,11 @@ README.
 | | Where | Default | Who sets it |
 | --- | --- | --- | --- |
 | `RecalculateBeforeSave` | upstream, before the workbook reaches the engine | **`true`** — the adapter's only behavioural default | adapter, overridable by the caller |
-| `LoadOptions.Recalculate` | engine-side, its own `strict-v1` recalculation mode | `Off` — the engine's default, untouched | caller only, through `Load` |
+| `LoadOptions.Recalculate` | engine-side, its own recalculation (`Auto`, `Off`, `StrictV1`) | `Auto` — the engine's default, untouched | caller only, through `Load` |
 
-The adapter must never set `LoadOptions.Recalculate`. Turning engine recalculation on for the caller
-would change rendered values behind an option the caller never chose; leaving it at the engine
-default keeps CLI parity exact.
+The adapter must never set `LoadOptions.Recalculate`. Choosing another mode for the caller would
+change rendered values behind an option the caller never chose; leaving it at the engine default
+keeps CLI parity exact.
 
 **MiniExcel family:** `RecalculateBeforeSave` is **absent** from `MiniExcelRendlioOptions`, not
 present-and-false. There is no upstream workbook object in that call — the input is an already
