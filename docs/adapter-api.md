@@ -14,6 +14,12 @@ requires the exact signatures to be settled in this repository's own spec file, 
 file. The repository rules the charter hands down are published verbatim in
 [README.md](../README.md).
 
+**The engine's names in this document are out of date.** The API spec was rewritten on 30 December
+2026: the library is `Rendlio.Sheets`, with one static `SheetsConverter.Convert` and one
+`SheetsConvertOptions`. `RendlioWorkbook`, `RenderPdf`, `LoadOptions`, `PdfRenderOptions` and
+`RenderResult` are names of the text before it. Whoever writes the first adapter carries them over
+first, and decides D1 and D3 anew with it.
+
 ## 0. Scope
 
 Fixed here, for every package in this repository:
@@ -44,7 +50,8 @@ conflict with row 2; it may not extend it. Anything contract-shaped that is miss
 
 ## 2. The engine surface the adapters bind to
 
-From the API spec §3, quoted to the extent the adapters touch it:
+From §3 of the API spec as it stood before 30 December 2026, quoted to the extent the adapters touch
+it:
 
 ```csharp
 public sealed class RendlioWorkbook : IDisposable
@@ -221,7 +228,7 @@ exception from this table or an engine/upstream exception propagating unchanged.
 ### 3.6 Streams, files, cancellation, threading
 
 1. **The adapter never disposes a stream the caller supplied**, input or output, and never seeks the
-   output stream. Streams it creates itself, it disposes.
+   output stream. Streams it creates itself, it disposes, except the buffer of §5.1.
 2. **Path output form:** opened `FileMode.Create` / `FileAccess.Write` / `FileShare.None`. If
    anything throws after the file is created, the adapter deletes the partially written file before
    letting the exception propagate — a truncated PDF that a later process can read is worse than no
@@ -236,37 +243,60 @@ exception from this table or an engine/upstream exception propagating unchanged.
    generally is not, and the adapter promises nothing it cannot keep — the XML docs say the call is
    safe to use concurrently only with distinct workbook instances.
 6. **Memory.** The ClosedXML family buffers the serialized workbook in memory once (§5.1), so peak
-   footprint is roughly the `.xlsx` size on top of the caller's workbook. A temporary file would
-   trade that for workbook content on disk and cleanup risk, and is rejected.
+   footprint is roughly the `.xlsx` size on top of the caller's workbook, which keeps that buffer
+   until it is saved again. A temporary file would trade that for workbook content on disk and
+   cleanup risk, and is rejected.
    `LoadOptions.MaxMemoryMb` caps engine-tracked allocation only (API spec §4.1) — it does not cover
    this buffer. Documented in `<remarks>`, not silently absorbed.
 
 ## 4. Pre-save recalculation — the ClosedXML-family default
 
-The charter's safe-default rule makes this the canonical correct-by-default behaviour. By default the
-engine calculates a workbook only when a formula was saved without a result, when the file does not
-say which Excel calculated it, or when it asks to be calculated on opening. In every other case it
-renders the cached formula values the upstream workbook carries, and so it does in manual calculation
-mode and where it cannot calculate one of the formulas. A workbook built or mutated in memory can
-carry stale ones. The adapter's job is to make that footgun unreachable by accident.
+The charter's safe-default rule makes this the canonical correct-by-default behaviour. The engine
+sees a file, not a workbook object. By default it calculates that file only when a formula was saved
+without a result, when the file does not say which Excel calculated it, or when it asks to be
+calculated on opening. In every other case it prints the results the file holds, stale ones
+included, and so it does in manual calculation mode and where it cannot calculate one of the
+formulas. What the file holds depends on the calls that save it. Measured (§11): a workbook that
+Excel saved, with `A1+A2` in `B1` and the result 5, is loaded, and `A1` is raised by one.
+
+| The calls | `B1` in the file | Printed, engine at `Auto` | Printed, engine at `Off` |
+| --- | --- | --- | --- |
+| `SaveAs(stream)` | no result | 6, calculated by the engine | nothing, reported |
+| `RecalculateAllFormulas()`, then `SaveAs(stream)` | no result | 6, calculated by the engine | nothing, reported |
+| `SaveAs(stream, validate: false, evaluateFormulae: true)` | **5, the stale one** | 5, not reported | 5, not reported |
+| `RecalculateAllFormulas()`, then `SaveAs(stream, validate: false, evaluateFormulae: true)` | 6 | 6 | 6 |
+
+The adapter's job is to make the first three rows unreachable by accident.
 
 **The default is on.** `RecalculateBeforeSave` is `true` in the options record's property
 initializer, so every call path starts from it (§3.3 rule 2).
 
-**What it does.** Immediately before serializing the workbook for the engine, the adapter calls
-`IXLWorkbook.RecalculateAllFormulas()` on it — present in ClosedXML 0.102.2 through 0.105.0
-(verified, §11).
+**What it does.** Two calls, because neither is enough alone — the first calculates every formula and
+saves nothing, the second saves the results:
+
+```csharp
+if (options.RecalculateBeforeSave)
+{
+    workbook.RecalculateAllFormulas();
+}
+
+workbook.SaveAs(buffer, validate: false, evaluateFormulae: options.RecalculateBeforeSave);
+```
+
+`IXLWorkbook` has both in every ClosedXML release from 0.102.2 through 0.105.1 (verified, §11).
 
 **Unconditional, by design:**
 
 - It does not consult `IXLWorkbook.CalculateMode`. A workbook left in manual calculation mode is
   precisely the stale-value case this default exists for, so reading that property could only
   disable the fix exactly when it is needed. The adapter neither reads nor writes it.
-- It does not depend on upstream dirty-tracking, which is why `RecalculateAllFormulas()` is used
-  rather than the `evaluateFormulae` parameter of the three-argument `SaveAs` overload. That
-  overload would also drag in the `validate` parameter — schema validation nobody asked for — and it
-  varies across the range, while `RecalculateAllFormulas()` and `SaveAs(Stream)` are present
-  throughout it.
+- It does not depend on upstream dirty-tracking, which is why `RecalculateAllFormulas()` comes
+  first. `evaluateFormulae` alone calculates only the formulas upstream takes for changed, and saves
+  the others as they were. From 0.104.0 on, setting a cell of a workbook just loaded marks no
+  formula; 0.102.2 and 0.102.3 miss formulas as plain as `A1+A2`; and no release marks a formula
+  when a defined name in it is led to another cell.
+- It does not impose schema validation nobody asked for. `validate: false` checks nothing, and
+  neither does `SaveAs(Stream)`.
 - It does not scan for formulas to "optimise" the call away. What work is needed is upstream's
   decision.
 
@@ -274,12 +304,32 @@ initializer, so every call path starts from it (§3.3 rule 2).
 The adapter must not disable it based on workbook size, elapsed time, a previous failure, or the
 absence of formulas, and must not re-enable it when the caller turned it off.
 
+**Turned off, it leaves no results, not stale ones.** The file then holds no result of any formula;
+only of a data table does ClosedXML save every cell but the first as it was. At `Auto`, its default,
+the engine calculates the whole workbook itself. At `Off`, in manual calculation mode, and when it
+cannot calculate the workbook — one formula beyond it is enough — every formula cell prints empty.
+The report says so: `Status` is `Warnings`, or `UnsupportedContent` where a formula was the reason.
+
 **Failure propagates.** If upstream recalculation throws, the exception propagates unchanged and
 nothing is rendered. Catching it and rendering the stale values would be a silent approximation —
 forbidden by the charter's safe-default rule — and the adapter cannot write into the engine's report
 to disclose it (§12 item 3). Upstream is not contractually bound to a particular exception type, and
 the adapter does not wrap it into one: a wrapper would imply a stability promise this repository
-cannot make over an unmodified upstream.
+cannot make over an unmodified upstream. The exception comes from `RecalculateAllFormulas()`. The
+save can fail silently: a formula that `evaluateFormulae` cannot calculate is saved without a result.
+
+**Not every failure throws.** A reference to another workbook or over several sheets, an
+intersection of ranges, a data table and a circular reference throw, in every release of the range.
+These do not:
+
+- a function that ClosedXML does not have — `XLOOKUP`, `IFS`, `CHOOSE`, `INDIRECT` and `OFFSET` among
+  them — gives `#NAME?`;
+- an array formula or a spill over several cells can come out wrong: `D1:D3*A1` is `#N/A` after its
+  first cell in 0.102.2 and 0.102.3, and `IF(D1:D3>1,D1:D3*A1,0)` repeats its first cell in 0.105.0
+  and 0.105.1.
+
+Either takes the place of the result Excel had saved, and is printed; nothing in the report says so.
+What an adapter does about it is open (§12 item 4).
 
 **It has an observable side effect.** The caller's workbook has its cached values refreshed — the
 adapter mutates the object it was handed. That is the point of the default, and it must be stated in
@@ -296,6 +346,11 @@ README.
 The adapter must never set `LoadOptions.Recalculate`. Choosing another mode for the caller would
 change rendered values behind an option the caller never chose; leaving it at the engine default
 keeps CLI parity exact.
+
+A workbook that ClosedXML built from nothing gets both: its file names no Excel, so the engine at
+`Auto` calculates it again whatever results were saved. And ClosedXML calculates in the culture of
+the calling thread, which `LoadOptions.Culture` does not reach: with 1234.5 in `A1`, `A1&""` is
+`1234,5` under a German one.
 
 **MiniExcel family:** `RecalculateBeforeSave` is **absent** from `MiniExcelRendlioOptions`, not
 present-and-false. There is no upstream workbook object in that call — the input is an already
@@ -344,12 +399,20 @@ is the direct one and the path form is the convenience over it.
 Order of operations, fixed:
 
 1. validate arguments (§3.5);
-2. if `RecalculateBeforeSave`, recalculate (§4);
-3. serialize once into a `MemoryStream` via `SaveAs(Stream)` — the one-argument overload, so no
-   schema validation is imposed;
+2. if `RecalculateBeforeSave`, `RecalculateAllFormulas()` (§4);
+3. serialize once into a `MemoryStream` with the `SaveAs` call of §4, so that the results of step 2
+   are in the file and no schema validation is imposed, and rewind it;
 4. `RendlioWorkbook.Load(buffer, options.Load, cancellationToken)`;
 5. `RenderPdf(output, options.Pdf, cancellationToken)`, returning its `RenderResult` unchanged;
-6. dispose the buffer and the handle; never the caller's streams.
+6. dispose the handle; never the caller's streams, and not the buffer.
+
+**The buffer stays open because the caller's workbook goes on reading it.** After `SaveAs(Stream)`,
+in every release of the range, the workbook's next save starts from that stream. Were it disposed,
+that save would throw `ObjectDisposedException` — the second call of the example below, and every
+`SaveAs` of the caller's own. A `MemoryStream` holds nothing but memory, so leaving it open costs
+nothing else. One effect the adapter cannot undo, and `<remarks>` states it: after the call, the
+caller's `Save()` writes to the buffer, and no longer to the file or stream the workbook came from.
+`SaveAs(path)` writes its file as ever.
 
 The happy path a consumer sees, which is the charter's own example unchanged:
 
@@ -371,9 +434,9 @@ wb.SaveToRendlioPdf("out.pdf", o => o with                      // escape hatch
 
 ### 5.2 `Rendlio.Interop.ClosedXmlReport`
 
-Upstream: ClosedXML.Report (unmodified). Extension target: its template type (`XLTemplate` — see §11
-for what is and is not verified). Same four-overload set, same order of operations, with
-`ClosedXmlReportRendlioOptions` and `ClosedXmlReportRendlio`.
+Upstream: ClosedXML.Report (unmodified). Extension target: its template type, `XLTemplate` (verified,
+§11). Same four-overload set, same order of operations, with `ClosedXmlReportRendlioOptions` and
+`ClosedXmlReportRendlio`.
 
 Two package-specific rules:
 
@@ -382,8 +445,9 @@ Two package-specific rules:
    re-running it on an already-generated template is a behaviour change the adapter has no standing
    to make. The XML docs state plainly that the template must be generated first, and the
    `<example>` shows `Generate()` before the call.
-2. **The recalculation default of §4 applies through the workbook the template wraps.** If the
-   pinned upstream version does not expose it, the adapter is blocked and the fix is an upstream
+2. **The recalculation default of §4 applies through the workbook the template wraps**,
+   `XLTemplate.Workbook`. The template's own `SaveAs(Stream)` saves no results either. If a pinned
+   upstream version does not expose that workbook, the adapter is blocked and the fix is an upstream
    contribution (repository rule 2) — never a fork, and never a quietly dropped default.
 
 ### 5.3 `Rendlio.Interop.MiniExcel`
@@ -454,7 +518,7 @@ error, so this is a build gate, not a wish. Required on every public member:
   conversion;
 - `<exception>` for every entry in §3.5 plus the engine exceptions of §2 that can reach the caller;
 - `<remarks>` on the ClosedXML-family methods stating the recalculation default, that it mutates the
-  caller's workbook, and how to turn it off;
+  caller's workbook, how to turn it off, and where the caller's `Save()` writes afterwards (§5.1);
 - `<example>` on each package's primary overload, in the form-B shape of §3.2;
 - `<see cref="…"/>` cross-references, so the options record is reachable from the method in
   IntelliSense.
@@ -492,14 +556,22 @@ An adapter conforms when all of these hold:
 
 1. The one-liner works end-to-end for the upstream's idiomatic hello-world, and the returned report
    is reachable (the charter's acceptance criteria).
-2. Recalculation is demonstrated, not asserted: a formula-bearing workbook, an input cell mutated,
-   saved through the adapter, and the rendered PDF shows the recomputed value — with a control path
-   that does not use the adapter showing the stale one (the charter's acceptance criteria).
+2. Recalculation is demonstrated, not asserted: a workbook that Excel saved, with a formula over two
+   cells and its result, is loaded from its file, one of the two cells is mutated, and the PDF from
+   the adapter shows the recomputed value — with a control path that does not use the adapter
+   showing the stale one (the charter's acceptance criteria). The control is the same file with the
+   same change, saved with `evaluateFormulae: true` but without `RecalculateAllFormulas()` (§4, third
+   row). `SaveAs(Stream)` is no control: it saves no result, so the engine at `Auto` calculates, and
+   the page is right without the adapter. Nor is a workbook built in memory, which the engine at
+   `Auto` calculates in any case (§4).
 3. `RecalculateBeforeSave = false` is the only thing that disables it, including for a workbook in
-   manual calculation mode.
+   manual calculation mode. That mode is also where the page tells: an empty cell instead of the
+   result. Elsewhere the engine at `Auto` fills the cell, and the page is the same either way.
 4. Report JSON from an adapter call is byte-identical to the CLI's for the same input and options.
 5. A workbook with unsupported content returns — `Status == UnsupportedContent`, no exception.
-6. Caller-supplied streams are open and undisposed after the call; the adapter's own are gone.
+6. Caller-supplied streams are open and undisposed after the call; the adapter's own are gone, except
+   the buffer of §5.1. In the ClosedXML family a second call on the same workbook succeeds, and so
+   does a `SaveAs` of the caller's own.
 7. A failed render leaves no partially written file behind on the path output form.
 8. Every public member carries the docs of §7, and `dotnet build -warnaserror` is clean.
 9. The public surface matches §5 exactly — no extra public type, no widened visibility for a test.
@@ -520,7 +592,7 @@ disagrees should push back on the row, not on the whole document.
 | D3 | Options record exposes `LoadOptions` + `PdfRenderOptions`, not `ConvertOptions` | `ConvertOptions.Format`/`Dpi` are meaningless in a PDF-only method; the split pair has no dead field (§3.3 rule 4) |
 | D4 | Return `RenderResult`; no `out`, no wrapper | Charter allows return or out; `out _` swallows, a wrapper drifts from the report spec (§3.4 rule 1) |
 | D5 | Per-package options record name, no shared package | Two adapters installed together must not collide, and no shared package exists to hold one (§3.1) |
-| D6 | `RecalculateAllFormulas()`, not `SaveAs(…, evaluateFormulae: true)` | Independent of dirty-tracking; avoids imposing `validate`; present across the whole range (§4) |
+| D6 | `RecalculateAllFormulas()`, then `SaveAs(stream, validate: false, evaluateFormulae: true)` | The first alone saves no result; the second alone goes by upstream's dirty-tracking and saves stale ones. `validate: false` imposes no validation, and both are present across the whole range (§4) |
 | D7 | Recalculation ignores `CalculateMode` | Manual mode is the stale-value case the default exists for (§4) |
 | D8 | Recalculation failure propagates unwrapped | A silent stale render is forbidden; a wrapper type would promise stability over an unmodified upstream (§4) |
 | D9 | Stream output overloads in addition to path | Upstream parity (`SaveAs(String)`/`SaveAs(Stream)`); the engine primitive is the stream form (§5.1) |
@@ -529,44 +601,48 @@ disagrees should push back on the row, not on the whole document.
 | D12 | `RecalculateBeforeSave` absent, not false, in the MiniExcel options | Nothing to recalculate; a `false` field would read as a default silently turned off (§4) |
 | D13 | Adapters make no AOT/trim claim | The claim would be about an upstream this repository does not control, and suppressing the warnings to keep it is forbidden (§8) |
 | D14 | The explicit-`null` ambiguity is accepted and documented | Removing either overload form costs the charter's lambda or configuration-built options (§3.2 rule 5) |
+| D15 | The buffer the workbook was saved into is not disposed | ClosedXML reads the workbook's next save from it; disposed, every later save of the caller's workbook throws (§5.1) |
 
 ## 11. Verified, and not
 
-Checked on a development machine against the packages in the local NuGet cache
-(`ClosedXML` 0.102.2 / 0.104.2 / 0.105.0 — documentation files and assemblies):
+Checked on 2 January 2027 against the packages from nuget.org: every `ClosedXML` release from
+0.102.2 through 0.105.1 (0.102.2, 0.102.3, 0.104.0, 0.104.1, 0.104.2, 0.105.0, 0.105.1), and
+`ClosedXML.Report` 0.2.10, 0.2.11 and 0.2.12, each over the ClosedXML it brings. What names no
+release holds in all of them:
 
-- `ClosedXML.Excel.IXLWorkbook.RecalculateAllFormulas()` — present in all three versions.
-- `ClosedXML.Excel.IXLWorkbook.SaveAs(Stream)` — present in all three; the three-argument overloads
-  `SaveAs(String, Boolean, Boolean)` / `SaveAs(Stream, Boolean, Boolean)` exist in 0.105.0 with an
-  `evaluateFormulae` parameter.
+- `ClosedXML.Excel.IXLWorkbook` has `RecalculateAllFormulas()`, `SaveAs(Stream)` and
+  `SaveAs(Stream stream, Boolean validate, Boolean evaluateFormulae = false)`.
+- **The table of §4**, with a workbook that Excel 16.0.20625 saved: the four files, rendered by the
+  engine at `Auto` and at `Off`. The formulas §4 names as failing, with workbooks of the same Excel.
+- **The same in real workbooks.** Of the engine's 360 public test workbooks, 125 have formulas and
+  can be saved with 0.105.1: `SaveAs(Stream)` saved a result for none of their 30,338 formula cells.
+  In 78 a result changes when every typed number is raised by one: `evaluateFormulae` alone saved
+  10,674 of those 10,697 results as they had been. With 0.102.2 it was 191 of 8,192, in 67.
+- What a save does to the caller's next one (§5.1).
 - `ClosedXML.Excel.IXLWorkbook.CalculateMode` exists — hence the explicit rule not to read it.
 - ClosedXML ships `netstandard2.0` and `netstandard2.1` assets, compatible with `net8.0`/`net10.0`.
 - **`ClosedXML.Excel.LoadOptions` exists** and collides with the engine's `LoadOptions`
   (§3.3 footgun 2). Confirmed as `CS0104` at a consumer call site, and confirmed absent for
   `PdfRenderOptions`, `RenderResult`, `CompatReport`, `RecalcMode` and `RendlioStatus`.
+- `ClosedXML.Report.XLTemplate` has `Generate()` and, as `Workbook`, the `IXLWorkbook` it wraps.
 
-Compiled, in a scratch project outside the repository (`net10.0`, nullable on, warnings as errors,
-real ClosedXML 0.105.0, the API spec's shapes standing in for the unpublished engine library): the
-full §5.1 surface plus five consumer call-site forms — the happy path, the form-B lambda including a
-nested `with`, the options-object form, the stream-output form, and the static call form — build with
-zero warnings and zero errors. The explicit-`null` ambiguity of §3.2 rule 5 was reproduced as
-`CS0121`. The probe was deleted afterwards.
+Compiled and run, in a scratch project outside the repository (`net8.0` and `net10.0`, nullable on,
+warnings as errors, ClosedXML 0.102.2, 0.104.2 and 0.105.1, the engine's library built from source
+behind the shapes of §2): the full §5.1 surface with its order of operations, its example, the
+options-object form, the stream-output form, the static call form, and items 2 and 3 of §9. Zero
+warnings, zero errors, and the pages §4 and §9 name. The explicit-`null` ambiguity of §3.2 rule 5 was
+reproduced as `CS0121`.
 
 Not verifiable here, and why:
 
 - **The engine library is not published yet**, so no snippet in this document can be compiled
-  against the real package. The engine shapes above are quoted verbatim from the API spec; INT-5
-  must re-run the probe against the real package.
-- **ClosedXML.Report is not in the local cache**, so its template type name is taken from upstream
-  documentation rather than verified. It is the one public-surface element here that is unchecked; a
-  wrong name cannot ship, because it fails to compile on day one, and nothing else in §5.2 depends
-  on it.
-- **MiniExcel is not in the local cache.** §5.3 needs no MiniExcel member, which is itself the
-  substance of §12 item 2.
+  against the real package. INT-5 must re-run the probe against it, with its own names.
+- **MiniExcel was not looked at.** §5.3 needs no MiniExcel member, which is itself the substance of
+  §12 item 2.
 
 ## 12. Open, and not decided here
 
-Three questions this document deliberately does not answer. None of them changes the adapter surface
+Four questions this document deliberately does not answer. None of them changes the adapter surface
 fixed above, and none blocks INT-5, INT-6 or INT-7 beyond the engine's publication, which §11
 already gates them on. Item 1 is a hard prerequisite — an adapter project file cannot be written
 without the `PackageReference` id — but it is answered by observation the moment the engine package
@@ -577,7 +653,8 @@ ships, and nothing can start before that anyway.
    public types in namespace `Rendlio`. The adapters need one `PackageReference` id and one `using`.
    It also decides footgun 2's blast radius: while the engine namespace encloses
    `Rendlio.Interop.*`, the `LoadOptions` collision is a consumer-only problem; if the namespace
-   becomes `Rendlio.Sheets`, the adapters' own sources need the alias too.
+   becomes `Rendlio.Sheets`, the adapters' own sources need the alias too. *Answered since:* the API
+   spec of 30 December 2026 says `Rendlio.Sheets` for both, and has no `LoadOptions` left to collide.
 2. **Whether `Rendlio.Interop.MiniExcel` takes a MiniExcel dependency at all.** The charter's sketch
    renders an already-written file, which needs no MiniExcel API — yet its acceptance criteria
    require each package to reference its unmodified upstream. Either the acceptance criterion or the
@@ -589,3 +666,10 @@ ships, and nothing can start before that anyway.
    report spec's v1 is frozen and additive optional fields bump the minor version, so this is an
    engine-side decision. Until it is made, the adapters disclose the default in their XML docs and
    READMEs (§7) and nowhere else.
+4. **Who calculates what ClosedXML cannot.** With the default of §4 on, such a workbook ends in an
+   exception, or prints an error value or a wrong number where its file held Excel's result. With it
+   off, the file holds no results and the engine at `Auto` calculates: `XLOOKUP`, `IFS`, `CHOOSE` and
+   the array formulas of §4 come out right, while one `INDIRECT` or `OFFSET` leaves every formula
+   cell empty and is named in the report. The charter's rule that the default is on is older than the
+   engine's own calculation, so the answer is the charter's. Until it is given, §4 holds, and the
+   adapters say in their XML docs and READMEs what ClosedXML does not calculate.
