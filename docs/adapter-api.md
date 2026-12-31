@@ -320,15 +320,21 @@ save can fail silently: a formula that `evaluateFormulae` cannot calculate is sa
 
 **Not every failure throws.** A reference to another workbook or over several sheets, an
 intersection of ranges, a data table and a circular reference throw, in every release of the range.
-These do not:
+So does a structured reference such as `Orders[Amount]` in 0.102.2 and 0.102.3, and up to 0.104.2 the
+`SUBTOTAL(109,…)` that Excel writes into the total row of a table. These do not:
 
-- a function that ClosedXML does not have — `XLOOKUP`, `IFS`, `CHOOSE`, `INDIRECT` and `OFFSET` among
-  them — gives `#NAME?`;
-- an array formula or a spill over several cells can come out wrong: `D1:D3*A1` is `#N/A` after its
-  first cell in 0.102.2 and 0.102.3, and `IF(D1:D3>1,D1:D3*A1,0)` repeats its first cell in 0.105.0
-  and 0.105.1.
+- a function that ClosedXML does not have gives `#NAME?`, and everyday ones are among them: `LOOKUP`,
+  `AVERAGEIF`, `RANK`, `SMALL`, `CHOOSE`, `IFNA`, `IFS`, `XLOOKUP`, `INDIRECT` and `OFFSET`;
+- an array formula can come out wrong. `D1:D3*A1` over three cells is `#N/A` after its first cell in
+  0.102.2 and 0.102.3. In 0.105.0 and 0.105.1 an `IF` over ranges takes their first cells alone:
+  `IF(D1:D3>1,D1:D3*A1,0)` repeats one result, `SUM(IF(D1:D3>1,E1:E3,0))` adds up `E1` or nothing;
+- an ordinary formula can give another value than Excel. From 0.104.0 on, a table on another sheet is
+  read at the same addresses of the formula's own sheet, so `SUM(Orders[Amount])` is 0 where those
+  cells are empty. In every release `SUBTOTAL(9,…)` adds up the rows that a filter hides as well,
+  `D:D*10` takes the first cell of the column in every row, `ROUND(1.005,2)` is 1 and not 1.01, and
+  `TEXT(2.5,"0")` is 2 and not 3.
 
-Either takes the place of the result Excel had saved, and is printed; nothing in the report says so.
+Each takes the place of the result Excel had saved, and is printed; nothing in the report says so.
 What an adapter does about it is open (§12 item 4).
 
 **It has an observable side effect.** The caller's workbook has its cached values refreshed — the
@@ -518,7 +524,8 @@ error, so this is a build gate, not a wish. Required on every public member:
   conversion;
 - `<exception>` for every entry in §3.5 plus the engine exceptions of §2 that can reach the caller;
 - `<remarks>` on the ClosedXML-family methods stating the recalculation default, that it mutates the
-  caller's workbook, how to turn it off, and where the caller's `Save()` writes afterwards (§5.1);
+  caller's workbook, that ClosedXML does not calculate every formula as Excel does (§4), how to turn
+  it off, and where the caller's `Save()` writes afterwards (§5.1);
 - `<example>` on each package's primary overload, in the form-B shape of §3.2;
 - `<see cref="…"/>` cross-references, so the options record is reachable from the method in
   IntelliSense.
@@ -535,7 +542,8 @@ carries — "ClosedXML is MIT-licensed" — which says strictly more anyway. `Re
 keeps only the positive half of the rule, that `README.md` states the accurate term.
 
 Each package README states, prominently: the recalculation default and how to override it (the
-charter's safe-default rule), and the version-pinning policy (rule 3 in [README.md](../README.md)).
+charter's safe-default rule), in the ClosedXML family which formulas ClosedXML does not calculate as
+Excel does (§12 item 4), and the version-pinning policy (rule 3 in [README.md](../README.md)).
 
 ## 8. Package-level requirements
 
@@ -561,9 +569,10 @@ An adapter conforms when all of these hold:
    the adapter shows the recomputed value — with a control path that does not use the adapter
    showing the stale one (the charter's acceptance criteria). The control is the same file with the
    same change, saved with `evaluateFormulae: true` but without `RecalculateAllFormulas()` (§4, third
-   row). `SaveAs(Stream)` is no control: it saves no result, so the engine at `Auto` calculates, and
-   the page is right without the adapter. Nor is a workbook built in memory, which the engine at
-   `Auto` calculates in any case (§4).
+   row). The formula is `A1+A2`: 0.102.2 and 0.102.3 take `SUM(A1:A2)` for changed, and the control
+   would show the new value too. `SaveAs(Stream)` is no control: it saves no result, so the engine at
+   `Auto` calculates, and the page is right without the adapter. Nor is a workbook built in memory,
+   which the engine at `Auto` calculates in any case (§4).
 3. `RecalculateBeforeSave = false` is the only thing that disables it, including for a workbook in
    manual calculation mode. That mode is also where the page tells: an empty cell instead of the
    result. Elsewhere the engine at `Auto` fills the cell, and the page is the same either way.
@@ -617,7 +626,10 @@ release holds in all of them:
 - **The same in real workbooks.** Of the engine's 360 public test workbooks, 125 have formulas and
   can be saved with 0.105.1: `SaveAs(Stream)` saved a result for none of their 30,338 formula cells.
   In 78 a result changes when every typed number is raised by one: `evaluateFormulae` alone saved
-  10,674 of those 10,697 results as they had been. With 0.102.2 it was 191 of 8,192, in 67.
+  10,674 of those 10,697 results as they had been. With 0.102.2 it was 191 of 8,192, in 67. In 113 of
+  the 125 Excel had saved results: with nothing changed in them, `RecalculateAllFormulas()` of 0.105.1
+  throws in 13, gives `#NAME?` in 9 and another value than Excel's in 12 — not counted are two with
+  today's date and one that was calculated in another language.
 - What a save does to the caller's next one (§5.1).
 - `ClosedXML.Excel.IXLWorkbook.CalculateMode` exists — hence the explicit rule not to read it.
 - ClosedXML ships `netstandard2.0` and `netstandard2.1` assets, compatible with `net8.0`/`net10.0`.
@@ -668,8 +680,10 @@ ships, and nothing can start before that anyway.
    READMEs (§7) and nowhere else.
 4. **Who calculates what ClosedXML cannot.** With the default of §4 on, such a workbook ends in an
    exception, or prints an error value or a wrong number where its file held Excel's result. With it
-   off, the file holds no results and the engine at `Auto` calculates: `XLOOKUP`, `IFS`, `CHOOSE` and
-   the array formulas of §4 come out right, while one `INDIRECT` or `OFFSET` leaves every formula
-   cell empty and is named in the report. The charter's rule that the default is on is older than the
-   engine's own calculation, so the answer is the charter's. Until it is given, §4 holds, and the
-   adapters say in their XML docs and READMEs what ClosedXML does not calculate.
+   off, the file holds no results and the engine at `Auto` calculates: the formulas that §4 names as
+   failing without an exception come out as in Excel, except those with `INDIRECT` or `OFFSET`. One
+   formula that the engine does not calculate — `CELL` and `ADDRESS` are two more such functions —
+   leaves every formula cell empty and is named in the report. The charter's rule that the default is
+   on is older than the engine's own calculation, so the answer is the charter's. Until it is given,
+   §4 holds, and the adapters say in their XML docs and READMEs which formulas ClosedXML does not
+   calculate as Excel does.
