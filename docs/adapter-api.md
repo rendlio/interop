@@ -16,7 +16,7 @@ file. The repository rules the charter hands down are published verbatim in
 
 **The engine's names in this document are out of date.** The API spec was rewritten on 30 December
 2026: the library is `Rendlio.Sheets`, with one static `SheetsConverter.Convert` and one
-`SheetsConvertOptions`. `RendlioWorkbook`, `RenderPdf`, `LoadOptions`, `PdfRenderOptions` and
+`SheetsConversionOptions`. `RendlioWorkbook`, `RenderPdf`, `LoadOptions`, `PdfRenderOptions` and
 `RenderResult` are names of the text before it. Whoever writes the first adapter carries them over
 first, and decides D1 and D3 anew with it.
 
